@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -29,39 +28,6 @@ class LibreSpeedServer {
   Uri get download => base.resolve(dlPath);
   Uri get upload => base.resolve(ulPath);
   Uri get ping => base.resolve(pingPath);
-
-  factory LibreSpeedServer.fromJson(Map<String, dynamic> json) {
-    String readString(String key, {String? defaultValue}) {
-      final value = json[key];
-      if (value == null && defaultValue != null) return defaultValue;
-      if (value is! String) {
-        throw FormatException('LibreSpeed server field "$key" must be text.');
-      }
-      return value;
-    }
-
-    var server = readString('server').trim();
-    if (server.startsWith('//')) server = 'https:$server';
-    if (!server.startsWith('https://')) {
-      throw const FormatException('LibreSpeed server must use HTTPS.');
-    }
-
-    var base = Uri.parse(server);
-    if (base.scheme != 'https' || base.host.isEmpty) {
-      throw const FormatException('LibreSpeed server must use HTTPS.');
-    }
-    if (!base.path.endsWith('/')) {
-      base = base.replace(path: '${base.path}/');
-    }
-
-    return LibreSpeedServer(
-      name: readString('name'),
-      base: base,
-      dlPath: readString('dlURL', defaultValue: 'backend/garbage.php'),
-      ulPath: readString('ulURL', defaultValue: 'backend/empty.php'),
-      pingPath: readString('pingURL', defaultValue: 'backend/empty.php'),
-    );
-  }
 }
 
 class StaticDownloadServer {
@@ -80,7 +46,6 @@ class _DownloadCandidate {
   final Uri? warmUri;
   final bool isCloudflare;
   final bool isStaticFile;
-  final bool isLastResort;
   final double pingMs;
 
   const _DownloadCandidate({
@@ -89,7 +54,6 @@ class _DownloadCandidate {
     required this.warmUri,
     required this.isCloudflare,
     required this.isStaticFile,
-    required this.isLastResort,
     required this.pingMs,
   });
 }
@@ -167,9 +131,6 @@ class SpeedtestService {
     }
   }
 
-  static final Uri _serverListUri = Uri.parse(
-    'https://librespeed.org/backend-servers/servers.php',
-  );
   static final LibreSpeedServer _fallbackServer = LibreSpeedServer(
     name: 'Cloudflare Edge Anycast',
     base: Uri.parse('https://speed.cloudflare.com/'),
@@ -178,24 +139,13 @@ class SpeedtestService {
     pingPath: '__down?bytes=0',
   );
 
-  /// Hardcoded guaranteed backup servers so failover works even if
-  /// the remote server list endpoint is unreachable or times out.
-  static final List<LibreSpeedServer> _builtInBackupServers = [
-    LibreSpeedServer(
-      name: 'LibreSpeed Tokyo, Japan (A573)',
-      base: Uri.parse('https://librespeed.a573.net/'),
-      dlPath: 'backend/garbage.php',
-      ulPath: 'backend/empty.php',
-      pingPath: 'backend/empty.php',
-    ),
-    LibreSpeedServer(
-      name: 'LibreSpeed Amsterdam (Clouvider)',
-      base: Uri.parse('https://ams.speedtest.clouvider.net/backend/'),
-      dlPath: 'garbage.php',
-      ulPath: 'empty.php',
-      pingPath: 'empty.php',
-    ),
-  ];
+  static final LibreSpeedServer _tokyoServer = LibreSpeedServer(
+    name: 'LibreSpeed Tokyo, Japan (A573)',
+    base: Uri.parse('https://librespeed.a573.net/'),
+    dlPath: 'backend/garbage.php',
+    ulPath: 'backend/empty.php',
+    pingPath: 'backend/empty.php',
+  );
 
   static final List<StaticDownloadServer> _staticDownloadCandidates = [
     StaticDownloadServer(
@@ -270,113 +220,43 @@ class SpeedtestService {
   }
 
   Future<void> pickBestServer() async {
-    final candidates = <LibreSpeedServer>[
-      _fallbackServer,
-      ..._builtInBackupServers,
-    ];
-
-    var fetchedCount = 0;
-    try {
-      final response = await _client
-          .get(_serverListUri)
-          .timeout(const Duration(seconds: 8));
-      if (response.statusCode == 200) {
-        final decoded = jsonDecode(response.body);
-        if (decoded is List) {
-          for (final entry in decoded) {
-            if (entry is! Map<String, dynamic>) continue;
-            try {
-              final server = LibreSpeedServer.fromJson(entry);
-              fetchedCount++;
-              if (!candidates.any((candidate) => candidate.base == server.base)) {
-                candidates.add(server);
-              }
-            } on FormatException {
-              // Ignore invalid or non-HTTPS server entries.
-            }
-          }
-        }
-        if (kSpeedLog) {
-          debugPrint('[Servers] list fetch: ok, $fetchedCount servers (https only)');
-        }
-      } else if (kSpeedLog) {
-        debugPrint('[Servers] list fetch: failed (HTTP ${response.statusCode})');
-      }
-    } on Object catch (e) {
-      if (kSpeedLog) {
-        debugPrint('[Servers] list fetch: failed ($e)');
-      }
-      // Keep _fallbackServer and _builtInBackupServers
-    }
-
-    final resultsFuture = Future.wait(candidates.map(_quickPing));
-    final staticFuture = Future.wait(
+    final pingsFuture = Future.wait(
+      [_fallbackServer, _tokyoServer].map(_quickPing),
+    );
+    final mirrorsFuture = Future.wait(
       _staticDownloadCandidates.map(_probeStaticServer),
     );
-    final results = await resultsFuture;
-    final staticResults = await staticFuture;
+    final pings = await pingsFuture;
+    final mirrors =
+        (await mirrorsFuture).whereType<_DownloadCandidate>().toList()
+          ..sort((a, b) => a.pingMs.compareTo(b.pingMs));
 
-    final reachable = results.where((result) => result.value.isFinite).toList()
-      ..sort((left, right) {
-        // Guarantee Cloudflare Anycast Edge stays first if reachable
-        final leftIsCloudflare = left.key.base == _fallbackServer.base;
-        final rightIsCloudflare = right.key.base == _fallbackServer.base;
-        if (leftIsCloudflare && !rightIsCloudflare) return -1;
-        if (rightIsCloudflare && !leftIsCloudflare) return 1;
-        return left.value.compareTo(right.value);
-      });
-    if (reachable.isEmpty) {
-      // If ping check was blocked, still retain fallback servers
-      _servers = candidates;
-    } else {
-      _servers = reachable.map((result) => result.key).toList();
-    }
+    // Reachable servers go first, but neither one is ever dropped.
+    _servers = [
+      for (final p in pings)
+        if (p.value.isFinite) p.key,
+      for (final p in pings)
+        if (!p.value.isFinite) p.key,
+    ];
 
-    // Build unified download candidate list:
-    // 1. Cloudflare first (if reachable, or fallback if all failed)
-    // 2. Static-file servers + non-backup LibreSpeed servers sorted by ping
-    // 3. Built-in backup LibreSpeed servers (Tokyo, Amsterdam) last
-    final downloadList = <_DownloadCandidate>[];
-    for (final entry in reachable) {
-      final s = entry.key;
-      final isCf = s.base == _fallbackServer.base;
-      final isBackup = _builtInBackupServers.any((b) => b.base == s.base);
-      downloadList.add(
-        _DownloadCandidate(
-          name: s.name,
-          downloadUri: s.download,
-          warmUri: isCf ? null : s.ping,
-          isCloudflare: isCf,
-          isStaticFile: false,
-          isLastResort: isBackup,
-          pingMs: entry.value,
-        ),
+    _DownloadCandidate toCandidate(MapEntry<LibreSpeedServer, double> p) {
+      final isCf = p.key.base == _fallbackServer.base;
+      return _DownloadCandidate(
+        name: p.key.name,
+        downloadUri: p.key.download,
+        warmUri: isCf ? null : p.key.ping,
+        isCloudflare: isCf,
+        isStaticFile: false,
+        pingMs: p.value,
       );
     }
-    for (final s in staticResults) {
-      if (s != null) downloadList.add(s);
-    }
-    downloadList.sort((a, b) {
-      if (a.isCloudflare && !b.isCloudflare) return -1;
-      if (b.isCloudflare && !a.isCloudflare) return 1;
-      if (a.isLastResort && !b.isLastResort) return 1;
-      if (b.isLastResort && !a.isLastResort) return -1;
-      return a.pingMs.compareTo(b.pingMs);
-    });
-    if (downloadList.isEmpty) {
-      downloadList.add(
-        _DownloadCandidate(
-          name: _fallbackServer.name,
-          downloadUri: _fallbackServer.download,
-          warmUri: null,
-          isCloudflare: true,
-          isStaticFile: false,
-          isLastResort: false,
-          pingMs: double.infinity,
-        ),
-      );
-    }
-    _downloadCandidates = downloadList;
+
+    final cloudflare = toCandidate(pings[0]);
+    final tokyo = toCandidate(pings[1]);
+    _downloadCandidates = pings[0].value.isFinite
+        ? [cloudflare, ...mirrors, tokyo]
+        : [...mirrors, cloudflare, tokyo];
+
     _serversReady = true;
     _serverCacheTimestamp = DateTime.now();
   }
@@ -416,26 +296,18 @@ class SpeedtestService {
   ) async {
     try {
       final timer = Stopwatch()..start();
-      http.StreamedResponse response;
-      try {
-        final headReq = http.Request('HEAD', server.fileUri);
-        response = await _client.send(headReq).timeout(const Duration(seconds: 2));
-        await response.stream.drain<void>().catchError((_) {});
-        if (response.statusCode != 200 && response.statusCode != 206) {
-          final rangeReq = http.Request('GET', server.fileUri)
-            ..headers['Range'] = 'bytes=0-0';
-          response = await _client.send(rangeReq).timeout(const Duration(seconds: 2));
-          await response.stream.drain<void>().catchError((_) {});
-        }
-      } catch (_) {
-        final rangeReq = http.Request('GET', server.fileUri)
-          ..headers['Range'] = 'bytes=0-0';
-        response = await _client.send(rangeReq).timeout(const Duration(seconds: 2));
-        await response.stream.drain<void>().catchError((_) {});
-      }
+      final request = http.Request('GET', server.fileUri)
+        ..headers['Range'] = 'bytes=0-0';
+      final response =
+          await _client.send(request).timeout(const Duration(seconds: 2));
       timer.stop();
-
       final status = response.statusCode;
+      if (status == 206) {
+        await response.stream.drain<void>();
+      } else {
+        // Do not drain: this could be the full file.
+        await response.stream.listen(null).cancel();
+      }
       if (status != 200 && status != 206) {
         if (kSpeedLog) {
           debugPrint('[Candidate] name=${server.name} ping=failed reason=HTTP $status valid=no');
@@ -444,14 +316,18 @@ class SpeedtestService {
       }
 
       int? totalLength;
-      final contentRange = response.headers['content-range'];
-      if (contentRange != null) {
-        final slashIdx = contentRange.lastIndexOf('/');
-        if (slashIdx != -1) {
-          totalLength = int.tryParse(contentRange.substring(slashIdx + 1).trim());
+      if (status == 206) {
+        final contentRange = response.headers['content-range'];
+        if (contentRange != null) {
+          final slashIdx = contentRange.lastIndexOf('/');
+          if (slashIdx != -1) {
+            totalLength =
+                int.tryParse(contentRange.substring(slashIdx + 1).trim());
+          }
         }
+      } else {
+        totalLength = int.tryParse(response.headers['content-length'] ?? '');
       }
-      totalLength ??= int.tryParse(response.headers['content-length'] ?? '');
 
       if (totalLength == null || totalLength < _minStaticFileBytes) {
         if (kSpeedLog) {
@@ -470,7 +346,6 @@ class SpeedtestService {
         warmUri: null,
         isCloudflare: false,
         isStaticFile: true,
-        isLastResort: false,
         pingMs: pingMs,
       );
     } on Object catch (e) {
@@ -541,11 +416,20 @@ class SpeedtestService {
   }
 
   Future<double> _measurePing() async {
-    final pingUri = _servers.first.ping;
-    final isCf = _servers.first.base == _fallbackServer.base;
+    for (final server in _servers) {
+      final ping = await _pingServer(server);
+      if (ping != null) return ping;
+    }
+    throw StateError('Ping test received no successful responses.');
+  }
+
+  Future<double?> _pingServer(LibreSpeedServer server) async {
+    final pingUri = server.ping;
+    final isCf = server.base == _fallbackServer.base;
+    const pingTimeout = Duration(seconds: 5);
     try {
       if (isCf) _cloudflareRequestsThisRun++;
-      await _client.get(_bust(pingUri)).timeout(_requestTimeout);
+      await _client.get(_bust(pingUri)).timeout(pingTimeout);
     } on Object {
       // The warm-up request is not included in the measured samples.
     }
@@ -557,18 +441,18 @@ class SpeedtestService {
         final timer = Stopwatch()..start();
         final response = await _client
             .get(_bust(pingUri))
-            .timeout(_requestTimeout);
+            .timeout(pingTimeout);
         timer.stop();
         if (response.statusCode == 200 || response.statusCode == 204) {
           results.add(timer.elapsedMicroseconds / 1000.0);
         }
       } on Object {
-        // Failed requests are excluded; the test fails if no samples succeed.
+        // Failed requests are excluded; returns null if no samples succeed.
       }
     }
 
     if (results.isEmpty) {
-      throw StateError('Ping test received no successful responses.');
+      return null;
     }
     results.sort();
     return max(1.0, results[results.length ~/ 2]);
@@ -582,21 +466,7 @@ class SpeedtestService {
   ) async {
     onProgress('Testing Download...', 0, 0.15);
 
-    final candidates = _downloadCandidates.isNotEmpty
-        ? _downloadCandidates
-        : _servers
-            .map(
-              (s) => _DownloadCandidate(
-                name: s.name,
-                downloadUri: s.download,
-                warmUri: s.base == _fallbackServer.base ? null : s.ping,
-                isCloudflare: s.base == _fallbackServer.base,
-                isStaticFile: false,
-                isLastResort: _builtInBackupServers.any((b) => b.base == s.base),
-                pingMs: double.infinity,
-              ),
-            )
-            .toList();
+    final candidates = _downloadCandidates;
 
     Object? lastError;
     for (var i = 0; i < candidates.length; i++) {

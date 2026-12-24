@@ -7,91 +7,98 @@ import 'package:http/http.dart' as http;
 import 'package:wifi_audit_app/services/speedtest_service.dart';
 
 class _FakeHttpClient extends http.BaseClient {
-  final bool simulatePrimaryServerBlock;
+  static const _mirrorHosts = {
+    'sin-speed.hetzner.com',
+    'sgp-ping.vultr.com',
+    'speedtest.singapore.linode.com',
+  };
+
+  final bool blockCloudflare;
+  final bool blockMirrors;
   final bool failAllDownloads;
-  var fallbackDownloadRequests = 0;
-  var fallbackUploadRequests = 0;
+
+  final List<String> requestedHosts = [];
+  var mirrorDownloadRequests = 0;
+  var tokyoDownloadRequests = 0;
+  var tokyoUploadRequests = 0;
 
   _FakeHttpClient({
-    this.simulatePrimaryServerBlock = false,
+    this.blockCloudflare = false,
+    this.blockMirrors = false,
     this.failAllDownloads = false,
   });
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final uri = request.url;
+    requestedHosts.add(uri.host);
 
-    if (uri.host == 'librespeed.org' &&
-        uri.path == '/backend-servers/servers.php') {
-      return http.StreamedResponse(
-        Stream.value(
-          utf8.encode(
-            '[{"name":"Fast test server",'
-            '"server":"https://fast.speedtest.test/backend",'
-            '"dlURL":"garbage.php","ulURL":"empty.php",'
-            '"pingURL":"empty.php"}]',
-          ),
-        ),
-        200,
-      );
+    // Cloudflare Anycast
+    if (uri.host == 'speed.cloudflare.com') {
+      if (blockCloudflare) {
+        return http.StreamedResponse(Stream.fromIterable([<int>[]]), 503);
+      }
+      if (request.method == 'GET' && uri.path == '/__down') {
+        if (uri.queryParameters['bytes'] == '0') {
+          return http.StreamedResponse(Stream.fromIterable([<int>[]]), 200);
+        }
+        if (failAllDownloads) {
+          return http.StreamedResponse(Stream.fromIterable([<int>[]]), 503);
+        }
+        final chunk = Uint8List(65536);
+        final stream = Stream.fromIterable(List.generate(16, (_) => chunk));
+        return http.StreamedResponse(stream, 200);
+      }
+      if (request.method == 'POST' && uri.path == '/__up') {
+        return http.StreamedResponse(
+          Stream.fromIterable([utf8.encode('OK')]),
+          200,
+        );
+      }
     }
 
-    if (request.method == 'GET' &&
-        (uri.path == '/backend/empty.php' || uri.path == '/__down')) {
-      if (uri.host == 'speed.cloudflare.com' ||
-          uri.host == 'ams.speedtest.clouvider.net') {
-        await Future<void>.delayed(const Duration(milliseconds: 5));
+    // Singapore static mirrors (download-only)
+    if (_mirrorHosts.contains(uri.host) && request.method == 'GET') {
+      if (request.headers['Range'] == 'bytes=0-0') {
+        if (blockMirrors) {
+          return http.StreamedResponse(Stream.fromIterable([<int>[]]), 503);
+        }
+        return http.StreamedResponse(
+          Stream.value([0]),
+          206,
+          headers: {'content-range': 'bytes 0-0/1073741824'},
+        );
       }
-      if (uri.queryParameters['bytes'] == '0' ||
-          uri.path == '/backend/empty.php') {
+      if (blockMirrors || failAllDownloads) {
+        return http.StreamedResponse(Stream.fromIterable([<int>[]]), 503);
+      }
+      mirrorDownloadRequests++;
+      final chunk = Uint8List(65536);
+      final stream = Stream.fromIterable(List.generate(16, (_) => chunk));
+      return http.StreamedResponse(stream, 200);
+    }
+
+    // LibreSpeed Tokyo (A573) backup
+    if (uri.host == 'librespeed.a573.net') {
+      if (request.method == 'GET' && uri.path == '/backend/empty.php') {
         return http.StreamedResponse(Stream.fromIterable([<int>[]]), 200);
       }
-      if (failAllDownloads ||
-          (simulatePrimaryServerBlock && uri.host == 'fast.speedtest.test')) {
+      if (request.method == 'GET' && uri.path == '/backend/garbage.php') {
+        if (failAllDownloads) {
+          return http.StreamedResponse(Stream.fromIterable([<int>[]]), 503);
+        }
+        tokyoDownloadRequests++;
+        final chunk = Uint8List(65536);
+        final stream = Stream.fromIterable(List.generate(16, (_) => chunk));
+        return http.StreamedResponse(stream, 200);
+      }
+      if (request.method == 'POST' && uri.path == '/backend/empty.php') {
+        tokyoUploadRequests++;
         return http.StreamedResponse(
-          Stream.fromIterable([<int>[]]),
-          failAllDownloads ? 503 : 429,
+          Stream.fromIterable([utf8.encode('OK')]),
+          200,
         );
       }
-      if (uri.host == 'speed.cloudflare.com' ||
-          uri.host == 'ams.speedtest.clouvider.net') {
-        fallbackDownloadRequests++;
-      }
-      final chunk = Uint8List(65536);
-      final stream = Stream.fromIterable(List.generate(16, (_) => chunk));
-      return http.StreamedResponse(stream, 200);
-    }
-
-    if (request.method == 'GET' && uri.path == '/backend/garbage.php') {
-      if (uri.host == 'ams.speedtest.clouvider.net' ||
-          uri.host == 'speed.cloudflare.com') {
-        fallbackDownloadRequests++;
-      }
-      if (failAllDownloads ||
-          (simulatePrimaryServerBlock && uri.host == 'fast.speedtest.test')) {
-        return http.StreamedResponse(
-          Stream.fromIterable([<int>[]]),
-          failAllDownloads ? 503 : 429,
-        );
-      }
-      final chunk = Uint8List(65536);
-      final stream = Stream.fromIterable(List.generate(16, (_) => chunk));
-      return http.StreamedResponse(stream, 200);
-    }
-
-    if (request.method == 'POST' &&
-        (uri.path == '/backend/empty.php' || uri.path == '/__up')) {
-      if (uri.host == 'speed.cloudflare.com' ||
-          uri.host == 'ams.speedtest.clouvider.net') {
-        fallbackUploadRequests++;
-      }
-      if (simulatePrimaryServerBlock && uri.host == 'fast.speedtest.test') {
-        return http.StreamedResponse(Stream.fromIterable([<int>[]]), 429);
-      }
-      return http.StreamedResponse(
-        Stream.fromIterable([utf8.encode('OK')]),
-        200,
-      );
     }
 
     return http.StreamedResponse(Stream.fromIterable([<int>[]]), 404);
@@ -99,32 +106,9 @@ class _FakeHttpClient extends http.BaseClient {
 }
 
 void main() {
-  test('parses HTTPS LibreSpeed server URLs and rejects HTTP', () {
-    final server = LibreSpeedServer.fromJson({
-      'name': 'Test server',
-      'server': ' //speedtest.test/backend ',
-      'dlURL': 'garbage.php',
-      'ulURL': 'empty.php',
-      'pingURL': 'empty.php',
-    });
-
-    expect(server.base, Uri.parse('https://speedtest.test/backend/'));
-    expect(
-      server.download,
-      Uri.parse('https://speedtest.test/backend/garbage.php'),
-    );
-    expect(
-      () => LibreSpeedServer.fromJson({
-        'name': 'Insecure server',
-        'server': 'http://speedtest.test/',
-      }),
-      throwsFormatException,
-    );
-  });
-
   group('SpeedtestService', () {
     test(
-      'runs successfully and reports progress for both download and upload',
+      'normal run succeeds and never contacts librespeed.org or clouvider',
       () async {
         final client = _FakeHttpClient();
         final service = SpeedtestService.forTesting(
@@ -150,13 +134,21 @@ void main() {
         expect(phases, contains('Testing Download...'));
         expect(phases, contains('Testing Upload...'));
         expect(phases, contains('Test Completed'));
+        expect(
+          client.requestedHosts.any((h) => h.contains('librespeed.org')),
+          isFalse,
+        );
+        expect(
+          client.requestedHosts.any((h) => h.contains('clouvider')),
+          isFalse,
+        );
       },
     );
 
     test(
-      'fails over to the fallback server when the selected server rate limits',
+      'falls back to Singapore mirror for download and Tokyo for upload when Cloudflare is blocked',
       () async {
-        final client = _FakeHttpClient(simulatePrimaryServerBlock: true);
+        final client = _FakeHttpClient(blockCloudflare: true);
         final service = SpeedtestService.forTesting(
           client: client,
           measurementDuration: const Duration(milliseconds: 500),
@@ -167,11 +159,34 @@ void main() {
 
         final result = await service.runSpeedTest(onProgress: (_, _, _) {});
 
-        // Download should still work via fallback CDN
-        expect(client.fallbackDownloadRequests, greaterThan(0));
+        expect(client.mirrorDownloadRequests, greaterThan(0));
         expect(result.downloadMbps, greaterThan(0));
-        // Upload should also work via fallback upload endpoint
-        expect(client.fallbackUploadRequests, greaterThan(0));
+        expect(client.tokyoUploadRequests, greaterThan(0));
+        expect(result.uploadMbps, greaterThan(0));
+      },
+    );
+
+    test(
+      'falls back to Tokyo for download when Cloudflare and mirrors are blocked',
+      () async {
+        final client = _FakeHttpClient(
+          blockCloudflare: true,
+          blockMirrors: true,
+        );
+        final service = SpeedtestService.forTesting(
+          client: client,
+          measurementDuration: const Duration(milliseconds: 500),
+          parallelConnections: 2,
+          downloadBytesPerRequest: 1000000,
+          uploadBytesPerRequest: 100000,
+        );
+
+        final result = await service.runSpeedTest(onProgress: (_, _, _) {});
+
+        expect(client.mirrorDownloadRequests, 0);
+        expect(client.tokyoDownloadRequests, greaterThan(0));
+        expect(result.downloadMbps, greaterThan(0));
+        expect(client.tokyoUploadRequests, greaterThan(0));
         expect(result.uploadMbps, greaterThan(0));
       },
     );

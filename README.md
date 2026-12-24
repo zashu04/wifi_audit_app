@@ -12,7 +12,7 @@ A Flutter mobile application for conducting structured Wi-Fi and network infrast
 
 - 🏢 **Template & Site Management**: Create and manage reusable building sheets, audit locations, and target Wi-Fi networks (`TemplateManagerScreen`).
 - 📋 **Structured Audit Checklists**: Perform location-by-location network checks, record access-point status, signal strength, and attach photo evidence (`ChecklistScreen`, `ChecklistDetailScreen`).
-- 🚀 **Wi-Fi Telemetry & Speed Testing**: Measure download speed, upload speed, and ping latency against LibreSpeed-compatible HTTPS servers, alongside live Wi-Fi signal strength indicators (`AnalyzerScreen`, `SpeedtestService`).
+- 🚀 **Wi-Fi Telemetry & Speed Testing**: Measure download speed, upload speed, and ping latency using Cloudflare Anycast (primary), Singapore static mirrors (download failover), and LibreSpeed Tokyo (backup), alongside live Wi-Fi signal strength indicators (`AnalyzerScreen`, `SpeedtestService`).
 - 📊 **Report Generation & Sharing**: Export daily or date-targeted audit results into multi-sheet Excel workbooks (`.xlsx`) and PDF documents, with built-in support for opening, printing, and sharing (`ReportGenerator`).
 - 🗂️ **Audit History**: Browse past audit records and previously generated report files (`HistoryScreen`).
 
@@ -22,7 +22,7 @@ A Flutter mobile application for conducting structured Wi-Fi and network infrast
 | --- | --- | --- |
 | 📱 Framework | Flutter & Dart (`^3.13.5`) | Cross-platform mobile UI (Material Design) |
 | 🗄️ Local Database | `sqflite`, `path`, `path_provider` | SQLite persistence (`wifi_audit.db`, schema v4) |
-| 🌐 Speed Testing | `http`, `cronet_http` | HTTPS requests to LibreSpeed-compatible servers |
+| 🌐 Speed Testing | `http`, `cronet_http` | HTTPS requests to Cloudflare Anycast, Singapore mirrors, and LibreSpeed Tokyo backup |
 | 📗 Excel Export | `syncfusion_flutter_xlsio` | Multi-sheet `.xlsx` report generation |
 | 📄 PDF Export | `pdf`, `printing` | PDF report generation and printing |
 | 🧰 File & Device Utilities | `file_picker`, `open_filex`, `share_plus`, `permission_handler`, `wakelock_plus`, `wifi_signal_strength_indicator`, `intl` | File handling, sharing, permissions, screen wakelock, and signal UI |
@@ -38,7 +38,7 @@ lib/
 ├── screens/                           # UI screens (home, analyzer, checklist, history, template manager)
 ├── services/
 │   ├── database_helper.dart           # SQLite schema, migrations, and queries
-│   ├── speedtest_service.dart         # LibreSpeed HTTPS download/upload/ping tests
+│   ├── speedtest_service.dart         # Priority HTTPS download/upload/ping tests
 │   ├── report_generator.dart          # Excel (.xlsx) and PDF report generation
 │   └── storage_service.dart           # Local file storage for exports and evidence
 ├── theme/
@@ -78,5 +78,5 @@ flutter build apk --release
 ## 🔒 Data & Privacy
 
 - 💾 All audit templates, records, evidence images, and exported reports are stored locally on the device.
-- 🔐 Speed tests send HTTPS requests and test payloads to LibreSpeed-compatible servers.
+- 🔐 Speed tests send HTTPS requests and test payloads to Cloudflare Anycast, Singapore mirrors (Hetzner, Vultr, Linode), and LibreSpeed Tokyo (A573).
 - 📄 No license file is currently included in this repository.
